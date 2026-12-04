@@ -25,6 +25,7 @@ interface SavedTabState {
   viewColumn?: vscode.ViewColumn;
   isGroupActive: boolean;
   isGlobalActive: boolean;
+  isPinned?: boolean;
   cursor?: SavedCursorPosition;
 }
 
@@ -390,6 +391,7 @@ function createSessionSnapshot(): SessionFileContent {
       viewColumn: group.viewColumn,
       isGroupActive: tab.isActive,
       isGlobalActive: activeGroup?.activeTab === tab,
+      isPinned: tab.isPinned,
       cursor
     } as SavedTabState;
   });
@@ -420,6 +422,30 @@ async function readSessionFile(filePath: string): Promise<SessionFileContent | u
     }
   }
   return undefined;
+}
+
+/** Opens (or activates) a saved tab in its view column. Returns false if the file could not be opened. */
+async function showSavedTab(tabState: SavedTabState, options: { focus: boolean; applyCursor: boolean }): Promise<boolean> {
+  const uri = fromStoredPath(tabState.uri);
+  try {
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const editor = await vscode.window.showTextDocument(doc, {
+      viewColumn: tabState.viewColumn,
+      preview: false,
+      preserveFocus: !options.focus
+    });
+
+    if (options.applyCursor && tabState.cursor) {
+      const position = new vscode.Position(tabState.cursor.line, tabState.cursor.character);
+      editor.selection = new vscode.Selection(position, position);
+      editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+      recordCursorPosition(uri, position);
+    }
+    return true;
+  } catch (error) {
+    console.error(error);
+    return false;
+  }
 }
 
 async function restoreSessionFromEntry(entry: SessionFileRecord): Promise<void> {
@@ -456,61 +482,30 @@ async function restoreSessionFromEntry(entry: SessionFileRecord): Promise<void> 
 
   await vscode.commands.executeCommand('workbench.action.closeAllEditors');
 
-  const sortedTabs = [...sessionData.tabs].sort((a, b) => {
-    if (a.groupIndex === b.groupIndex) {
-      if (a.isGroupActive === b.isGroupActive) {
-        return a.tabIndex - b.tabIndex;
-      }
-      return a.isGroupActive ? 1 : -1;
-    }
-    return a.groupIndex - b.groupIndex;
-  });
-
-  let globalActive: SavedTabState | undefined;
+  // Open tabs in their original order so pinning (which moves a tab to the end of the
+  // pinned section) and appending keep the saved tab order intact.
+  const sortedTabs = [...sessionData.tabs].sort((a, b) =>
+    a.groupIndex === b.groupIndex ? a.tabIndex - b.tabIndex : a.groupIndex - b.groupIndex
+  );
 
   for (const tabState of sortedTabs) {
-    const uri = fromStoredPath(tabState.uri);
-    try {
-      const doc = await vscode.workspace.openTextDocument(uri);
-      const editor = await vscode.window.showTextDocument(doc, {
-        viewColumn: tabState.viewColumn,
-        preview: false,
-        preserveFocus: true
-      });
-
-      if (tabState.cursor) {
-        const position = new vscode.Position(tabState.cursor.line, tabState.cursor.character);
-        editor.selection = new vscode.Selection(position, position);
-        editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-        recordCursorPosition(uri, position);
-      }
-    } catch (error) {
-      vscode.window.showWarningMessage(`Failed to open file: ${uri.fsPath}`);
-    }
-
-    if (tabState.isGlobalActive) {
-      globalActive = tabState;
+    // Pinning acts on the active editor of the active group, so pinned tabs need focus.
+    const opened = await showSavedTab(tabState, { focus: !!tabState.isPinned, applyCursor: true });
+    if (!opened) {
+      vscode.window.showWarningMessage(`Failed to open file: ${fromStoredPath(tabState.uri).fsPath}`);
+    } else if (tabState.isPinned) {
+      await vscode.commands.executeCommand('workbench.action.pinEditor');
     }
   }
 
+  // Re-activate each group's active tab, then focus the globally active one last.
+  for (const tabState of sortedTabs.filter(tab => tab.isGroupActive && !tab.isGlobalActive)) {
+    await showSavedTab(tabState, { focus: false, applyCursor: false });
+  }
+
+  const globalActive = sortedTabs.find(tab => tab.isGlobalActive);
   if (globalActive) {
-    const uri = fromStoredPath(globalActive.uri);
-    try {
-      const doc = await vscode.workspace.openTextDocument(uri);
-      const editor = await vscode.window.showTextDocument(doc, {
-        viewColumn: globalActive.viewColumn,
-        preview: false,
-        preserveFocus: false
-      });
-      if (globalActive.cursor) {
-        const position = new vscode.Position(globalActive.cursor.line, globalActive.cursor.character);
-        editor.selection = new vscode.Selection(position, position);
-        editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-        recordCursorPosition(uri, position);
-      }
-    } catch (error) {
-      console.error(error);
-    }
+    await showSavedTab(globalActive, { focus: true, applyCursor: true });
   }
 
   vscode.window.showInformationMessage(`Restored session "${entry.name}".`);
@@ -1021,7 +1016,7 @@ class SessionProvider implements vscode.TreeDataProvider<SessionItem> {
         const uri = fromStoredPath(tabState.uri);
         const filePath = uri.fsPath;
         const fileLabel = path.basename(filePath);
-        const description = `Group ${tabState.groupIndex + 1}, Tab ${tabState.tabIndex + 1}`;
+        const description = `Group ${tabState.groupIndex + 1}, Tab ${tabState.tabIndex + 1}${tabState.isPinned ? ' 📌' : ''}`;
 
         const fileItem = new SessionItem(
           fileLabel,
