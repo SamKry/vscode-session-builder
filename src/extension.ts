@@ -319,6 +319,53 @@ function getTabUri(tab: vscode.Tab): vscode.Uri | undefined {
   return undefined;
 }
 
+/**
+ * Converts a file URI into the string stored in a session file.
+ * Files inside a workspace folder are stored as POSIX-style paths relative to that folder
+ * (prefixed with the folder name in multi-root workspaces) so session files stay portable.
+ * Files outside the workspace keep their full URI.
+ */
+function toStoredPath(uri: vscode.Uri): string {
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  if (!folder) {
+    return uri.toString();
+  }
+
+  const relative = path.posix.relative(folder.uri.path, uri.path);
+  const isMultiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+  return isMultiRoot ? `${folder.name}/${relative}` : relative;
+}
+
+/**
+ * Resolves a stored path back into a URI. Accepts full URIs (older session files),
+ * absolute file system paths, and paths relative to the workspace folder.
+ */
+function fromStoredPath(stored: string): vscode.Uri {
+  // A scheme needs at least two characters so Windows drive letters ("C:\...") are not mistaken for one.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(stored)) {
+    return vscode.Uri.parse(stored);
+  }
+
+  if (path.isAbsolute(stored)) {
+    return vscode.Uri.file(stored);
+  }
+
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  if (folders.length === 0) {
+    return vscode.Uri.file(stored);
+  }
+
+  const segments = stored.split(/[\\/]/);
+  if (folders.length > 1) {
+    const named = folders.find(folder => folder.name === segments[0]);
+    if (named) {
+      return vscode.Uri.joinPath(named.uri, ...segments.slice(1));
+    }
+  }
+
+  return vscode.Uri.joinPath(folders[0].uri, ...segments);
+}
+
 function collectTextTabs(): Array<{ tab: vscode.Tab; uri: vscode.Uri; group: vscode.TabGroup; groupIndex: number; tabIndex: number }> {
   const results: Array<{ tab: vscode.Tab; uri: vscode.Uri; group: vscode.TabGroup; groupIndex: number; tabIndex: number }> = [];
   vscode.window.tabGroups.all.forEach((group, groupIndex) => {
@@ -337,7 +384,7 @@ function createSessionSnapshot(): SessionFileContent {
   const tabs = collectTextTabs().map(({ tab, uri, group, groupIndex, tabIndex }) => {
     const cursor = lastKnownCursorPositions.get(uri.toString());
     return {
-      uri: uri.toString(),
+      uri: toStoredPath(uri),
       groupIndex,
       tabIndex,
       viewColumn: group.viewColumn,
@@ -386,7 +433,7 @@ async function restoreSessionFromEntry(entry: SessionFileRecord): Promise<void> 
     return;
   }
 
-  const sessionUris = new Set(sessionData.tabs.map(tab => tab.uri));
+  const sessionUris = new Set(sessionData.tabs.map(tab => fromStoredPath(tab.uri).toString()));
   const currentTabs = collectTextTabs();
 
   for (const { tab, uri } of currentTabs) {
@@ -422,7 +469,7 @@ async function restoreSessionFromEntry(entry: SessionFileRecord): Promise<void> 
   let globalActive: SavedTabState | undefined;
 
   for (const tabState of sortedTabs) {
-    const uri = vscode.Uri.parse(tabState.uri);
+    const uri = fromStoredPath(tabState.uri);
     try {
       const doc = await vscode.workspace.openTextDocument(uri);
       const editor = await vscode.window.showTextDocument(doc, {
@@ -447,7 +494,7 @@ async function restoreSessionFromEntry(entry: SessionFileRecord): Promise<void> 
   }
 
   if (globalActive) {
-    const uri = vscode.Uri.parse(globalActive.uri);
+    const uri = fromStoredPath(globalActive.uri);
     try {
       const doc = await vscode.workspace.openTextDocument(uri);
       const editor = await vscode.window.showTextDocument(doc, {
@@ -971,7 +1018,7 @@ class SessionProvider implements vscode.TreeDataProvider<SessionItem> {
       }
 
       return sessionData.tabs.map(tabState => {
-        const uri = vscode.Uri.parse(tabState.uri);
+        const uri = fromStoredPath(tabState.uri);
         const filePath = uri.fsPath;
         const fileLabel = path.basename(filePath);
         const description = `Group ${tabState.groupIndex + 1}, Tab ${tabState.tabIndex + 1}`;
